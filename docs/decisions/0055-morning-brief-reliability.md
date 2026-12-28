@@ -23,6 +23,10 @@ failure left no trace after Workers Free dropped unobserved invocation logs.
   when no brief file exists; the web card shows "No brief yet" plus that fixed code. A stale brief still falls back to
   the existing card lines unchanged.
 
+**Amendment (2026-12-28, accepted when the owner merges it).** A catch-up run that finds today's brief already written
+keeps the record of the run that wrote it. It used to replace it, so a brief without calendar or mail ended the day as
+"success". It still writes a record when today's is missing or says failed.
+
 ## Consequences
 
 One new allowlisted write path (`Automation/Scout Status/morning-brief.json`), two extra cron triggers, and a new

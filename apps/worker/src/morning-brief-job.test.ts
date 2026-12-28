@@ -189,6 +189,40 @@ describe('morning brief job (ADR-0046)', () => {
     expect(status(store)?.runStatus).toBe('success');
   });
 
+  it('a catch-up run keeps the status of the run that wrote the brief', async () => {
+    const store = await InMemoryStore.create({});
+    await run(store, { gather: async () => candidates({ unavailable: ['calendar'], unavailableCodes: { calendar: 'google-reauth-needed' } }) });
+    const first = store.text(MORNING_BRIEF_STATUS_PATH);
+    expect(status(store)).toMatchObject({ runStatus: 'degraded', lastError: 'unavailable:calendar' });
+    const writes = store.writeCalls;
+
+    const logs = await run(store, { now: `${DATE}T05:31:05Z` });
+    expect(store.writeCalls).toBe(writes);
+    expect(store.text(MORNING_BRIEF_STATUS_PATH)).toBe(first);
+    expect(logs).toMatchObject([{ status: 204, errorCode: 'already-written' }]);
+  });
+
+  it('a catch-up run still records the day when the last record is a failure or from another day', async () => {
+    const failedDay = await InMemoryStore.create({});
+    await run(failedDay, { gather: async () => { throw new Error('boom'); } });
+    expect(status(failedDay)?.runStatus).toBe('failed');
+    const withBrief = await InMemoryStore.create({
+      [MORNING_BRIEF_PATH]: serializeBriefFile(seedFile),
+      [MORNING_BRIEF_STATUS_PATH]: failedDay.text(MORNING_BRIEF_STATUS_PATH)!,
+    });
+    await run(withBrief, { now: `${DATE}T05:31:05Z` });
+    expect(status(withBrief)?.runStatus).toBe('success');
+
+    const yesterday = await InMemoryStore.create({});
+    await run(yesterday, { now: '2026-06-14T04:30:05Z' });
+    const nextDay = await InMemoryStore.create({
+      [MORNING_BRIEF_PATH]: serializeBriefFile(seedFile),
+      [MORNING_BRIEF_STATUS_PATH]: yesterday.text(MORNING_BRIEF_STATUS_PATH)!,
+    });
+    await run(nextDay);
+    expect(status(nextDay)?.lastAttemptAt).toContain(DATE);
+  });
+
   it('refuses an existing unreadable file and does not call the model', async () => {
     const store = await InMemoryStore.create({ [MORNING_BRIEF_PATH]: 'not json' });
     let gathers = 0;
