@@ -27,7 +27,8 @@ or per-version preview hostname exists to bypass Access.
    `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` exist only as `production` environment secrets.
 4. `tools/smoke-test.mjs` requests `/` and `/api/session` anonymously. Both must be stopped by Access (302/403,
    never 200) and the new version must carry 100% traffic. Each fetch is retried up to three times before the smoke
-   test is declared failed.
+   test is declared failed. With the `SMOKE_ACCESS_*` secrets set (setup step 7) it also checks that the Worker itself
+   answers; without them the summary says **NOT CHECKED**.
 5. On smoke failure the job runs `wrangler rollback <previous-version-id>` and exits red. The step summary always
    shows the new version id, previous version id, and the exact rollback command; token or secret values are never
    printed. If the status API is down the run is red and rollback is deliberately not attempted.
@@ -51,6 +52,11 @@ or per-version preview hostname exists to bypass Access.
 6. Under Settings → Rules → Rulesets, add a `main` ruleset that requires a pull request before merging and requires
    the `ci` status check. The exact fields available on this public free plan are to verify by owner while creating
    the ruleset.
+7. Let the smoke test reach the Worker. In Cloudflare Zero Trust → Access → Service credentials, create a service token
+   named `ci-smoke`. Then add a self-hosted Access application for `<host>` with path `api/deploy-check` only, and give
+   it one policy: action **Service Auth**, include that service token. Save the token's Client ID and Client Secret as
+   `SMOKE_ACCESS_CLIENT_ID` and `SMOKE_ACCESS_CLIENT_SECRET` on the `production` environment. When the token expires,
+   deploys turn red without rolling back.
 
 ## 0. Choose the plan (subrequests and CPU)
 

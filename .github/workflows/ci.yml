@@ -147,13 +147,18 @@ jobs:
             --domain "$PRODUCTION_HOST" \
             --tag "$GITHUB_SHA" 2>&1 | tee deploy.log
 
+      # The new version is already live here: a parse failure must not skip the smoke test and rollback below.
       - name: Extract new version
         id: new
+        continue-on-error: true
         run: |
           NEW_VERSION="$(node tools/smoke-test.mjs deploy-version --file apps/worker/deploy.log)"
           echo "new_version=${NEW_VERSION}" >> "$GITHUB_OUTPUT"
 
       - name: Smoke test and roll back on failure
+        env:
+          SMOKE_ACCESS_CLIENT_ID: ${{ secrets.SMOKE_ACCESS_CLIENT_ID }}
+          SMOKE_ACCESS_CLIENT_SECRET: ${{ secrets.SMOKE_ACCESS_CLIENT_SECRET }}
         run: |
           node tools/smoke-test.mjs \
             --base-url "https://$PRODUCTION_HOST" \

@@ -229,6 +229,10 @@ describe('production composition (review R10)', () => {
       .sign(kp.privateKey);
     const bad = await app.fetch(new Request(`${ORIGIN}/api/session`, { headers: { 'Cf-Access-Jwt-Assertion': other } }));
     expect(bad.status).toBe(401);
+    // tools/smoke-test.mjs calls this path with a CI service token and rolls production back on any other answer.
+    const deployCheck = await app.fetch(new Request(`${ORIGIN}/api/deploy-check`, { headers: { 'Cf-Access-Jwt-Assertion': other } }));
+    expect(deployCheck.status).toBe(401);
+    expect(await deployCheck.json()).toMatchObject({ code: 'unauthorized' });
   });
 
   it.each([
