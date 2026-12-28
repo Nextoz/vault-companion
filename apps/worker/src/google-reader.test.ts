@@ -155,6 +155,26 @@ describe('createGoogleReader', () => {
     expect(messageGets).toBeGreaterThanOrEqual(14);
   });
 
+  it('spends a capped number of message reads evenly over the labels', async () => {
+    const read: string[] = [];
+    const fetchImpl = vi.fn(async (input: string | URL | Request) => {
+      const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
+      if (url.hostname === 'oauth2.googleapis.com') return json({ access_token: TOKEN, scope: GOOD_SCOPE });
+      if (url.pathname.endsWith('/labels')) {
+        return json({ labels: [{ id: 'd', name: 'Jev/Deadline' }, { id: 'p', name: 'Jev/Payment' }, { id: 'r', name: 'Jev/Needs reply' }] });
+      }
+      if (url.pathname === '/gmail/v1/users/me/messages') {
+        const label = url.searchParams.getAll('labelIds').find((value) => value !== 'INBOX');
+        return json({ messages: Array.from({ length: label === 'p' ? 1 : 30 }, (_, i) => ({ id: `${label}${i}` })) });
+      }
+      read.push(url.pathname.split('/').at(-1)!);
+      return json({ payload: { headers: [{ name: 'From', value: 'Shop <no-reply@example.com>' }] } });
+    }) as typeof fetch;
+    const reader = createGoogleReader({ clientId: 'c', clientSecret: 's', refreshToken: 'r', fetch: fetchImpl, now: () => NOW, maxMessageReads: 6 });
+    await expect(reader.readMail()).resolves.toEqual([]);
+    expect(read).toEqual(['d0', 'd1', 'd2', 'p0', 'r0', 'r1']);
+  });
+
   it('returns a typed upstream-unavailable instead of throwing on network failure', async () => {
     const fetchImpl = vi.fn(async () => { throw new Error('network down'); }) as typeof fetch;
     await expect(makeReader(fetchImpl).readCalendar()).resolves.toEqual({ code: 'upstream-unavailable', message: 'reader unavailable', retryable: true });

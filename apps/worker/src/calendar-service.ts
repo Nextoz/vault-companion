@@ -55,7 +55,8 @@ export function createCalendarService(deps: CalendarServiceDeps): CalendarServic
         return { eventId: migrated.link.eventId, link: migrated.link };
       }
 
-      const created = await deps.writer.insert(request);
+      // No link, but an earlier attempt may have created the event and then failed to save the link (ADR-0073).
+      const created = (await deps.writer.reuseUnlinked?.(request)) ?? (await deps.writer.insert(request));
       if (isApiError(created)) return created;
 
       const written = await deps.links.putCalendarLink({

@@ -82,6 +82,8 @@ export interface PendingRecord {
   everSent: boolean;
   /** Failed attempts since the last success or user retry; drives backoff. */
   attempts: number;
+  /** Unexpected server failures ('internal') since the last user retry (ADR-0073). Absent on older rows (read as 0). */
+  serverFailures?: number;
   nextAttemptAt: number;
   /** `saving` is never persisted: an in-flight request is represented by its lease below. */
   state: 'pending' | 'attention';

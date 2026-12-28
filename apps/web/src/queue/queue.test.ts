@@ -176,6 +176,50 @@ describe('pending queue', () => {
     expect(await store.all()).toEqual([]);
   });
 
+  it('stops retrying a change that keeps crashing the server, until the user retries it (ADR-0073)', async () => {
+    const queue = await openQueue();
+    const crash = () => json(503, { code: 'internal', message: 'internal error', retryable: true });
+    const envelope = note();
+    await queue.enqueue(envelope, { accountKey: ACCOUNT_A, label: 'note' });
+    queue.setSession(ACCOUNT_A);
+    // Outages in between neither count nor reset the count.
+    for (let n = 0; n < 9; n++) {
+      for (const reply of [crash, unavailable503]) {
+        send.mockImplementationOnce(async () => reply());
+        await queue.flush();
+        clock += backoffMs(30);
+      }
+    }
+    expect(queue.getSnapshot().items[0]).toMatchObject({ state: 'pending' });
+    send.mockImplementationOnce(async () => crash());
+    await queue.flush();
+    expect(queue.getSnapshot().items[0]).toMatchObject({ state: 'attention', error: { code: 'internal' } });
+    clock += backoffMs(30);
+    send.mockClear();
+    await queue.flush();
+    expect(send).not.toHaveBeenCalled();
+
+    // The user's Retry starts the count again and sends the same bytes.
+    send.mockImplementationOnce(async () => crash()).mockImplementation(async (body) => ok(body));
+    await queue.retry(envelope.operationId);
+    await queue.flush();
+    expect(queue.getSnapshot().items[0]).toMatchObject({ state: 'pending' });
+    clock += backoffMs(30);
+    await queue.flush();
+    expect(send.mock.calls.at(-1)?.[0]).toBe(JSON.stringify(envelope));
+    expect(await store.all()).toEqual([]);
+  });
+
+  it('keeps retrying an outage without limit', async () => {
+    const queue = await openQueue();
+    await queue.enqueue(note(), { accountKey: ACCOUNT_A, label: 'note' });
+    queue.setSession(ACCOUNT_A);
+    send.mockImplementation(async () => unavailable503());
+    for (let n = 0; n < 25; n++) { await queue.flush(); clock += backoffMs(30); }
+    expect(send).toHaveBeenCalledTimes(25);
+    expect(queue.getSnapshot().items[0]).toMatchObject({ state: 'pending' });
+  });
+
   it('retries a 503 after backoff, and not before', async () => {
     const queue = await openQueue();
     send.mockImplementationOnce(async () => unavailable503()).mockImplementation(async (body) => ok(body));

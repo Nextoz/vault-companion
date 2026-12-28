@@ -2,6 +2,7 @@
 // path (the client sends a note path, never note text), refuses excluded paths and over-long notes before any
 // outbound call, and parses TypeSafe's typed answers strictly: an unrecognised answer is a typed error, never a guess.
 import type { ApiError, AskJevQuestion, AskJevResponse, NoteReadResponse } from '@vault-companion/contracts';
+import { createDailyCap, type DailyCap } from './daily-cap.ts';
 
 export const JEV_ENDPOINT = 'https://api.typesafe.ai/v1/systemone';
 export const JEV_MODEL = 'jev-1.13.0';
@@ -9,15 +10,11 @@ export const MAX_ASK_JEV_NOTE_CHARS = 100_000;
 export const DEFAULT_ASK_JEV_PER_DAY = 50;
 export const ASK_JEV_TIMEOUT_MS = 25_000;
 
-export interface JevRateLimit {
-  allow(): boolean;
-}
-
 export interface JevServiceDeps {
   readonly readNote: (path: string) => Promise<NoteReadResponse | ApiError>;
   readonly fetch: typeof fetch;
   readonly apiKey?: string | undefined;
-  readonly rateLimit?: JevRateLimit | undefined;
+  readonly rateLimit?: DailyCap | undefined;
   readonly timeoutMs?: number | undefined;
 }
 
@@ -30,30 +27,6 @@ export function isJevAllowedPath(path: string): boolean {
   const normalised = path.normalize('NFC').replaceAll('\\', '/').toLowerCase();
   return !(normalised === 'health' || normalised.startsWith('health/')
     || normalised === 'journal' || normalised.startsWith('journal/'));
-}
-
-const dayKey = (time: number) => new Date(time).toISOString().slice(0, 10);
-
-/**
- * Best-effort per-isolate daily cap. Cloudflare's execution model makes this approximate across isolates (and it
- * resets with a deploy), but it still stops an in-app loop from spending money for the rest of the day. There is no
- * existing KV/Durable Object rate-limit pattern in this codebase to reuse.
- */
-export function createJevDailyRateLimit(limit = DEFAULT_ASK_JEV_PER_DAY, now: () => number = () => Date.now()): JevRateLimit {
-  let day = dayKey(now());
-  let used = 0;
-  return {
-    allow(): boolean {
-      const current = dayKey(now());
-      if (current !== day) {
-        day = current;
-        used = 0;
-      }
-      if (used >= limit) return false;
-      used += 1;
-      return true;
-    },
-  };
 }
 
 type JevWireQuestion =
@@ -158,7 +131,7 @@ function refusalError(note: Extract<NoteReadResponse, { status: 'refused' }>): A
 }
 
 export function createJevService(deps: JevServiceDeps) {
-  const rateLimit = deps.rateLimit ?? createJevDailyRateLimit();
+  const rateLimit = deps.rateLimit ?? createDailyCap({ name: 'jev', limit: DEFAULT_ASK_JEV_PER_DAY });
   return {
     async askJev(path: string, questions: readonly AskJevQuestion[]): Promise<AskJevResponse | ApiError> {
       if (!isJevAllowedPath(path)) {
@@ -171,7 +144,7 @@ export function createJevService(deps: JevServiceDeps) {
         return apiError('note-too-long', 'This note is too long to send to Jev yet.', false);
       }
       if (!deps.apiKey) return apiError('jev-unavailable', 'Jev is not configured for this vault yet.', false);
-      if (!rateLimit.allow()) {
+      if (!(await rateLimit.allow())) {
         return apiError('jev-rate-limited', 'Jev has answered enough questions for today. Try again tomorrow.', false);
       }
 

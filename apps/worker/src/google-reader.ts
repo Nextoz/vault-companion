@@ -44,6 +44,8 @@ export interface GoogleReaderDeps {
   readonly refreshToken: string;
   readonly fetch: typeof fetch;
   readonly now: () => Date | number;
+  /** ADR-0073: most message reads per run, so automated mail cannot use up a cron's subrequests. Default: no cap. */
+  readonly maxMessageReads?: number;
 }
 
 export interface GoogleReader {
@@ -167,6 +169,19 @@ function parseMailItem(body: unknown, label: JevLabel): GoogleMailItem | null {
   const unsubscribe = headerValue(headers, 'List-Unsubscribe');
   if (isAutomated(from, unsubscribe)) return null;
   return { label, subject, sender: senderName(from) };
+}
+
+interface MailCandidate { readonly id: string; readonly label: JevLabel }
+
+/** At most `limit` candidates, taken in turn from each label so one full label cannot hide the others. Keeps order. */
+function capPerLabel(candidates: readonly MailCandidate[], limit: number): readonly MailCandidate[] {
+  if (candidates.length <= limit) return candidates;
+  const byLabel = LABELS.map(({ label }) => candidates.filter((candidate) => candidate.label === label));
+  const picked = new Set<MailCandidate>();
+  for (let i = 0; picked.size < limit; i++) {
+    for (const group of byLabel) if (group[i] && picked.size < limit) picked.add(group[i]!);
+  }
+  return candidates.filter((candidate) => picked.has(candidate));
 }
 
 export function createGoogleReader(deps: GoogleReaderDeps): GoogleReader {
@@ -312,7 +327,7 @@ export function createGoogleReader(deps: GoogleReaderDeps): GoogleReader {
     if (isApiError(labelIds)) return labelIds;
 
     const seenIds = new Set<string>();
-    const candidates: { readonly id: string; readonly label: JevLabel }[] = [];
+    const found: MailCandidate[] = [];
     for (const { label, name } of LABELS) {
       const labelId = labelIds[name];
       if (!labelId) continue;
@@ -321,9 +336,10 @@ export function createGoogleReader(deps: GoogleReaderDeps): GoogleReader {
       for (const messageId of ids) {
         if (seenIds.has(messageId)) continue;
         seenIds.add(messageId);
-        candidates.push({ id: messageId, label });
+        found.push({ id: messageId, label });
       }
     }
+    const candidates = capPerLabel(found, deps.maxMessageReads ?? Number.POSITIVE_INFINITY);
 
     const items: GoogleMailItem[] = [];
     let cursor = 0;

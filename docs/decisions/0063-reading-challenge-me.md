@@ -19,6 +19,8 @@ High-risk (outbound private text): `-Reviewer both`.
 - **Logging.** Only operation id, duration and outcome class. Never reflection text, question or answer.
 - **Secret.** Reuses `SCALEWAY_API_KEY`; without it the route answers `503 follow-up-unavailable`.
 
+**Amended by ADR-0073 (2026-12-28):** the daily cap is now shared by all isolates through KV.
+
 ## Alternatives
 - Jev: rejected, it returns probabilities not prose. No cap persistence (D1/KV): rejected, "nothing in D1" and no
   existing pattern. Client sends the text: rejected, widens the egress surface.

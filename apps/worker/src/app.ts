@@ -162,6 +162,8 @@ export interface AppDeps {
 }
 
 const MAX_BODY_BYTES = 64 * 1024;
+/** ADR-0073: a 50,000-character note at JSON's worst case of 6 bytes per character, plus the envelope. */
+const MAX_COMMAND_BODY_BYTES = 320 * 1024;
 const MAX_HEALTH_INGEST_BYTES = 1024 * 1024;
 const SHA = /^[0-9a-f]{40}$/;
 
@@ -170,7 +172,7 @@ export function statusFor(code: ErrorCode): number {
   if (code === 'forbidden') return 403;
   if (code === 'invalid' || code === 'clock-skew' || code === 'refused:path') return 400;
   if (code === 'not-found') return 404;
-  if (code === 'upstream-unavailable') return 503;
+  if (code === 'upstream-unavailable' || code === 'internal') return 503;
   if (code === 'calendar-write-unavailable' || code === 'google-reauth-needed' || code === 'google-scope-mismatch') return 503;
   if (code === 'jev-unavailable') return 503;
   if (code === 'jev-bad-answer') return 502;
@@ -742,7 +744,7 @@ export function createApp(deps: AppDeps) {
       return c.json(err('account-mismatch', 'this action was saved under a different sign-in'), 409);
     }
     const text = await c.req.text();
-    if (new TextEncoder().encode(text).length > MAX_BODY_BYTES) return c.json(err('invalid', 'body too large'), 400);
+    if (new TextEncoder().encode(text).length > MAX_COMMAND_BODY_BYTES) return c.json(err('invalid', 'body too large'), 400);
     let raw: unknown;
     try {
       raw = JSON.parse(text);
@@ -1019,6 +1021,8 @@ export function createApp(deps: AppDeps) {
     if (c.req.method === 'POST' && c.req.path === '/api/health/ring/ingest') {
       return c.json({ ok: false, error: 'ring ingest unavailable; resend' }, 503);
     }
+    // Told apart from an outage, so the queue stops retrying a change that always crashes (ADR-0073).
+    if (c.req.method === 'POST' && c.req.path === '/api/commands') return c.json(err('internal', 'internal error', true), 503);
     return c.json(err('upstream-unavailable', 'internal error', true), 503); // commands.md: 503 (R11)
   });
   return app;

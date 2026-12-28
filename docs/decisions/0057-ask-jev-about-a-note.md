@@ -19,6 +19,8 @@ High-risk: `-Reviewer both` (CodeRabbit + GLM second opinion).
 - **Logging.** Only operation id, duration, question types and status are logged; never note text, questions or answers.
 - **Secret.** The owner sets `TYPESAFE_API_KEY` himself via `wrangler secret put`; nobody reads or logs it.
 
+**Amended by ADR-0073 (2026-12-28):** the daily cap is now shared by all isolates through KV.
+
 ## Alternatives
 - **Direct Worker → TypeSafe (chosen).** Keeps the key server-side, reuses the existing auth/read path and fixed note
   path, and adds no client process. The private-text egress is one accepted, well-known hop.
