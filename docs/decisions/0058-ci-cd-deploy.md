@@ -30,6 +30,14 @@ approval, verify the production origin anonymously, record the versions, and rol
 - **No manual rights needed.** The owner keeps bootstrap/emergency access, but the Lead no longer needs production
   deploy rights; the normal deploy path is the GitHub Actions job.
 
+**Amendment (2026-12-28, accepted when the owner merges it).** The anonymous checks stop at Access, so they passed
+even with a Worker that crashed on every request. The smoke test now also calls `/api/deploy-check` with an Access
+service token and expects the Worker's own 401 (`unauthorized`); it is not a route, and the token's Access application
+covers only that path. Any other answer rolls back. If Access refuses the token, the run is red without a rollback,
+because that says nothing about the Worker. Without the two `SMOKE_ACCESS_*` secrets the check is skipped and the
+summary says so. If the new version id cannot be read from wrangler's output, the smoke test still runs and requires
+the live version to differ from the previous one.
+
 ## Branch protection
 
 The repository is public, so free GitHub plans normally allow a `main` ruleset. The exact ruleset fields for this

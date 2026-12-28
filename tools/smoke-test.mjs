@@ -6,6 +6,9 @@ import { parseArgs } from 'node:util';
 const WORKER_PACKAGE = '@vault-companion/worker';
 const DEFAULT_REASON = 'CI smoke test failed';
 const ALLOWED_STATUSES = new Set([302, 403]);
+// Not a real route: the Worker's auth middleware answers every unknown /api path with its own 401. The Access application
+// on this path admits only the CI service token, so that token reaches nothing else.
+const WORKER_CHECK_PATH = '/api/deploy-check';
 
 class NoCurrentDeploymentError extends Error {}
 
@@ -82,7 +85,16 @@ function defaultSleep() {
   return new Promise((resolve) => setTimeout(resolve, 1_000));
 }
 
-export async function fetchWithRetry(url, { fetchImpl = globalThis.fetch, attempts = 3, sleep = defaultSleep } = {}) {
+export async function fetchWithRetry(
+  url,
+  {
+    fetchImpl = globalThis.fetch,
+    attempts = 3,
+    sleep = defaultSleep,
+    headers,
+    accept = (response) => isAllowedSmokeStatus(response?.status),
+  } = {},
+) {
   const maxAttempts = Math.max(1, attempts);
   let response;
   let error = null;
@@ -91,8 +103,8 @@ export async function fetchWithRetry(url, { fetchImpl = globalThis.fetch, attemp
     try {
       // Never follow redirects: Cloudflare Access answers an anonymous visitor with a 302 to its login page, and following
       // it ends on that page's 200, which the smoke test would read as "app is open" and roll back (2026-10-07).
-      response = await fetchImpl(url, { redirect: 'manual' });
-      if (isAllowedSmokeStatus(response?.status)) {
+      response = await fetchImpl(url, { redirect: 'manual', ...(headers ? { headers } : {}) });
+      if (await accept(response)) {
         return { response, attempts: attempt, error: null };
       }
     } catch (caught) {
@@ -107,9 +119,47 @@ export async function fetchWithRetry(url, { fetchImpl = globalThis.fetch, attemp
   return { response, attempts: maxAttempts, error };
 }
 
+async function isWorkerRefusal(response) {
+  if (response?.status !== 401) return false;
+  try {
+    return (await response.json())?.code === 'unauthorized';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The anonymous checks stop at Cloudflare Access, so they pass even when the Worker crashes on every request. This one
+ * goes through Access with a service token and expects the Worker's own 401. `blocked` means Access refused the token
+ * (expired or misconfigured): that says nothing about the Worker, so it never causes a rollback.
+ */
+export async function checkWorker({ origin, accessToken, fetchImpl, attempts, sleep }) {
+  if (!accessToken) return { path: WORKER_CHECK_PATH, state: 'not-configured', status: null, attempts: 0, error: null };
+  let healthy = false;
+  const result = await fetchWithRetry(`${origin}${WORKER_CHECK_PATH}`, {
+    fetchImpl,
+    attempts,
+    sleep,
+    headers: { 'CF-Access-Client-Id': accessToken.id, 'CF-Access-Client-Secret': accessToken.secret },
+    accept: async (response) => (healthy = await isWorkerRefusal(response)),
+  });
+  const status = result.response?.status ?? null;
+  const state = healthy ? 'healthy' : isAllowedSmokeStatus(status) ? 'blocked' : 'broken';
+  return {
+    path: WORKER_CHECK_PATH,
+    state,
+    status,
+    attempts: result.attempts,
+    // Only the error class: a fetch error message could echo request headers.
+    error: result.error ? (result.error.name ?? 'Error') : null,
+  };
+}
+
 export async function runSmokeTest({
   baseUrl,
   newVersionId,
+  previousVersionId,
+  accessToken = null,
   deploymentStatus,
   versionError = null,
   fetchImpl = globalThis.fetch,
@@ -131,12 +181,22 @@ export async function runSmokeTest({
 
   const statusOk = checks.every((check) => check.error === null && isAllowedSmokeStatus(check.status));
   const currentVersionId = versionError ? null : findVersionAt100(deploymentStatus);
-  const versionOk = versionError ? false : currentVersionId === newVersionId;
+  // Without an id from wrangler's output, the live version must at least differ from the one before the deploy.
+  const versionKnown = Boolean(newVersionId);
+  const versionOk = versionError
+    ? false
+    : versionKnown
+      ? currentVersionId === newVersionId
+      : currentVersionId !== null && currentVersionId !== previousVersionId;
+  const worker = await checkWorker({ origin, accessToken, fetchImpl, attempts, sleep });
+  const workerOk = worker.state === 'healthy' || worker.state === 'not-configured';
 
   return {
-    ok: statusOk && versionOk,
+    ok: statusOk && versionOk && workerOk,
     statusOk,
     versionOk,
+    versionKnown,
+    worker,
     currentVersionId,
     versionError: versionError ?? null,
     checks,
@@ -152,15 +212,26 @@ export function rollbackIfSmokeFailed({
   if (smoke.ok) {
     return { rolledBack: false, skippedReason: null, rollbackResult: null };
   }
-  if (smoke.versionError && smoke.statusOk) {
+  const workerBroken = smoke.worker?.state === 'broken';
+  if (smoke.versionError && smoke.statusOk && !workerBroken) {
     return {
       rolledBack: false,
       skippedReason: `Cloudflare deployment status could not be read: ${smoke.versionError}`,
       rollbackResult: null,
     };
   }
+  if (smoke.statusOk && smoke.versionOk && smoke.worker?.state === 'blocked') {
+    return {
+      rolledBack: false,
+      skippedReason: 'Cloudflare Access refused the CI service token, so the Worker could not be checked',
+      rollbackResult: null,
+    };
+  }
   if (!previousVersionId || previousVersionId === 'none') {
     return { rolledBack: false, skippedReason: 'no previous production version was recorded', rollbackResult: null };
+  }
+  if (smoke.versionKnown === false && smoke.currentVersionId === previousVersionId) {
+    return { rolledBack: false, skippedReason: 'the previous version is still serving', rollbackResult: null };
   }
   let rollbackResult;
   try {
@@ -187,6 +258,14 @@ export function formatSummary({ newVersionId, previousVersionId, rollbackCommand
     lines.push(`- ${check.path}: ${result}${attempts}`);
   }
 
+  if (smoke.worker) {
+    const { path, state, status, error } = smoke.worker;
+    lines.push(
+      state === 'not-configured'
+        ? '- Worker itself: **NOT CHECKED** (SMOKE_ACCESS_CLIENT_ID / SMOKE_ACCESS_CLIENT_SECRET are not set)'
+        : `- Worker itself (${path}): ${state}, ${error ? `error (${error})` : `HTTP ${status}`}`,
+    );
+  }
   lines.push(
     `- New version at 100%: ${smoke.versionOk ? 'yes' : smoke.versionError ? `not verified (${smoke.versionError})` : 'no'}`,
   );
@@ -257,8 +336,16 @@ async function smokeMain(options) {
   const summaryFile = options['summary-file'];
 
   if (!baseUrl) fail('--base-url is required');
-  if (!newVersionId) fail('--new-version is required');
+  // Empty when wrangler's output could not be parsed: the checks must still run, or a bad deploy would stay live.
+  if (newVersionId === undefined) fail('--new-version is required (it may be empty)');
   if (!previousVersionId) fail('--previous-version is required');
+
+  const { SMOKE_ACCESS_CLIENT_ID: id, SMOKE_ACCESS_CLIENT_SECRET: secret } = process.env;
+  if (Boolean(id) !== Boolean(secret)) {
+    process.stdout.write('::warning::Only one of SMOKE_ACCESS_CLIENT_ID and SMOKE_ACCESS_CLIENT_SECRET is set.\n');
+  }
+  const accessToken = id && secret ? { id, secret } : null;
+  if (!accessToken) process.stdout.write('::warning::Smoke test did not check the Worker itself (no service token).\n');
 
   let deploymentStatus;
   let versionError = null;
@@ -268,7 +355,15 @@ async function smokeMain(options) {
     versionError = error.message;
   }
 
-  const smoke = await runSmokeTest({ baseUrl, newVersionId, deploymentStatus, versionError, attempts });
+  const smoke = await runSmokeTest({
+    baseUrl,
+    newVersionId,
+    previousVersionId,
+    accessToken,
+    deploymentStatus,
+    versionError,
+    attempts,
+  });
   const rollbackCommand = buildRollbackCommand(previousVersionId);
   const decision = rollbackIfSmokeFailed({ smoke, previousVersionId });
   const summary = formatSummary({ newVersionId, previousVersionId, rollbackCommand, smoke, decision });
