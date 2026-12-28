@@ -78,6 +78,8 @@ export const morningBriefStatusBytes = (record: ScoutStatus): Uint8Array =>
 
 export type MorningBriefStatusWriteResult =
   | { readonly kind: 'committed'; readonly commitSha: string; readonly operationId: string }
+  /** The run that wrote today's brief already left its record; nothing was written. */
+  | { readonly kind: 'already-recorded'; readonly operationId: string }
   | { readonly kind: 'not-written'; readonly reason: 'path-refused' | 'precondition-failed' | 'head-moved' | 'unknown-outcome'; readonly operationId: string };
 
 /**
@@ -91,6 +93,12 @@ export async function writeMorningBriefStatus(args: { readonly store: VaultStore
   for (let attempt = 1; attempt <= MORNING_BRIEF_STATUS_WRITE_ATTEMPTS; attempt++) {
     const { commitSha: base } = await args.store.head();
     const at = await readMorningBriefStatus(args.store, base);
+    // An already-written run knows nothing about the brief's sources: its record would turn "degraded, calendar
+    // unavailable" into "success". It only fills in a record that is missing, failed or from another day.
+    const last = at.prev?.history.at(-1);
+    if (args.facts.outcome === 'already-written' && last?.operationId === args.facts.operationId && last.status !== 'failed') {
+      return { kind: 'already-recorded', operationId: args.facts.operationId };
+    }
     const record = buildMorningBriefStatus(at.prev, args.facts);
     if (!canWrite(path, at.exists ? 'update' : 'create')) return { kind: 'not-written', reason: 'path-refused', operationId: args.facts.operationId };
     try {

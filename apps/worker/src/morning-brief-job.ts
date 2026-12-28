@@ -211,7 +211,7 @@ export async function runBriefJob(cron: string, deps: BriefJobDeps): Promise<voi
           store: deps.store,
           facts: { nowIso: now.toISOString(), operationId, outcome, unavailable, source, errorCode },
         });
-        if (statusResult.kind !== 'committed') {
+        if (statusResult.kind === 'not-written') {
           deps.log(sanitize({ ...base, status: 503, durationMs: Date.now() - started, errorCode: `status-not-written:${statusResult.reason}`, ...codesFact() }));
         }
       } catch (statusErr) {
