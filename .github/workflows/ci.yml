@@ -56,7 +56,8 @@ jobs:
         run: pnpm test
 
       - name: Standalone controller tests
-        run: node --test tools/glm-workflow.test.mjs tools/glm-supervisor.test.mjs
+        # One file at a time: both take the same machine-wide worker lock, so in parallel one can refuse the other.
+        run: node --test --test-concurrency=1 tools/glm-workflow.test.mjs tools/glm-supervisor.test.mjs
 
       - name: Install Playwright WebKit
         if: runner.os == 'Linux'
