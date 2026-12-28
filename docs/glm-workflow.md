@@ -13,7 +13,7 @@ to the parent process at runtime. Never put keys in a manifest or prompt.
 ```powershell
 node tools/glm-supervisor.mjs run C:/absolute/manifest.json C:/absolute/state-home
 node tools/glm-supervisor.mjs status C:/absolute/state-home
-node --test tools/glm-workflow.test.mjs tools/glm-supervisor.test.mjs
+node --test --test-concurrency=1 tools/glm-workflow.test.mjs tools/glm-supervisor.test.mjs
 ```
 
 The state home must be outside the worker workspace. The run can be started with

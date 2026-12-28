@@ -157,6 +157,43 @@ describe('unexpected service failure (rerun review Opus N4)', () => {
     const body = await res.text();
     expect(JSON.parse(body)).toEqual({ code: 'upstream-unavailable', message: 'internal error', retryable: true });
     expect(body).not.toContain(SENTINEL);
+    // A command that crashes the server says so, so the queue can stop retrying it (ADR-0073).
+    const command = await app.request('/api/commands', {
+      method: 'POST',
+      headers: { Origin: ORIGIN, 'X-VC-Request': '1', 'X-VC-Account': ACCOUNT, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        schemaVersion: 1, operationId: '00000000-0000-4000-a000-000000000001', type: 'CaptureNote',
+        occurredAt: '2026-09-24T14:00:00+02:00', baseRevision: '1'.repeat(40), payload: { text: 'Synthetic' },
+      }),
+    });
+    expect(command.status).toBe(503);
+    expect(await command.json()).toEqual({ code: 'internal', message: 'internal error', retryable: true });
+  });
+
+  it('accepts the longest note the contract allows in any script, and still caps the body (ADR-0073)', async () => {
+    const execute = vi.fn(async () => ({ code: 'conflict:stale' as const, message: 'synthetic', retryable: false }));
+    const app = createApp({
+      verify: async () => ({ ok: true, email: 'owner@example.com', accountKey: ACCOUNT }),
+      appOrigin: ORIGIN,
+      services: { readTasks: async () => { throw new Error('unused'); }, execute },
+      log: () => {},
+    });
+    const post = (text: string) => app.request('/api/commands', {
+      method: 'POST',
+      headers: { Origin: ORIGIN, 'X-VC-Request': '1', 'X-VC-Account': ACCOUNT, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        schemaVersion: 1, operationId: '00000000-0000-4000-a000-000000000002', type: 'CaptureNote',
+        occurredAt: '2026-09-24T14:00:00+02:00', baseRevision: '1'.repeat(40), payload: { text },
+      }),
+    });
+    // 1, 2 and 3 bytes per character, then the worst JSON escape (6 bytes per control character).
+    for (const ch of ['a', String.fromCharCode(0x416), String.fromCharCode(0x4e2d), String.fromCharCode(1)]) {
+      expect((await post(ch.repeat(50_000))).status).toBe(409);
+    }
+    expect(execute).toHaveBeenCalledTimes(4);
+    const tooBig = await post('a'.repeat(400_000));
+    expect(tooBig.status).toBe(400);
+    expect(await tooBig.json()).toMatchObject({ message: 'body too large' });
   });
 });
 

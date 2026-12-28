@@ -21,6 +21,11 @@ export type CalendarEventRemoveResult = { readonly removed: true };
 
 export interface CalendarWriter {
   insert(input: CalendarEventCreateRequest): Promise<CalendarEventWriteResult | ApiError>;
+  /**
+   * ADR-0073: for an item without a saved link. Finds the event an earlier attempt created for it, gives it the
+   * requested values and returns it; null when there is none.
+   */
+  reuseUnlinked?(input: CalendarEventCreateRequest): Promise<CalendarEventWriteResult | null | ApiError>;
   remove(eventId: string): Promise<CalendarEventRemoveResult | ApiError>;
 }
 
@@ -81,6 +86,25 @@ function privateMarker(event: Record<string, unknown> | null): boolean {
   return typeof priv?.vcOperationId === 'string' && priv.vcOperationId.trim() !== '';
 }
 
+/** The item key can contain task text, so Google only ever gets its hash. */
+async function itemMarker(itemKey: string): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(itemKey));
+  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function eventBody(input: CalendarEventCreateRequest): Promise<Record<string, unknown>> {
+  const colorId = colorForType(input.type);
+  return {
+    summary: input.title,
+    description: `From Vault Companion${input.notes === undefined ? '' : `\n${input.notes}`}`,
+    extendedProperties: { private: { vcOperationId: input.operationId, vcItem: await itemMarker(input.itemKey) } },
+    ...(colorId !== null ? { colorId } : {}),
+    ...(input.date !== undefined
+      ? { start: { date: input.date }, end: { date: nextDate(input.date) } }
+      : { start: { dateTime: input.start, timeZone: CALENDAR_TIME_ZONE }, end: { dateTime: input.end, timeZone: CALENDAR_TIME_ZONE } }),
+  };
+}
+
 export function createCalendarWriter(deps: CalendarWriterDeps): CalendarWriter {
   let tokenPromise: Promise<string | ApiError> | null = null;
 
@@ -119,43 +143,60 @@ export function createCalendarWriter(deps: CalendarWriterDeps): CalendarWriter {
     return token;
   };
 
+  const findEvent = async (token: string, property: string): Promise<string | null | ApiError> => {
+    const listParams = new URLSearchParams({ privateExtendedProperty: property, fields: 'items(id)' });
+    const listed = await deps.fetch(`${CALENDAR_URL}?${listParams.toString()}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!listed.ok) return apiError('upstream-unavailable', 'calendar writer is unavailable', true);
+    const listRoot = asRecord(await listed.json().catch(() => null));
+    const items = listRoot && Array.isArray(listRoot.items) ? listRoot.items : [];
+    for (const item of items) {
+      const id = asRecord(item)?.id;
+      if (typeof id === 'string' && id !== '') return id;
+    }
+    return null;
+  };
+
+  const reuseUnlinked = async (input: CalendarEventCreateRequest): Promise<CalendarEventWriteResult | null | ApiError> => {
+    const token = await ensureToken();
+    if (isApiError(token)) return token;
+    try {
+      const eventId = await findEvent(token, `vcItem=${await itemMarker(input.itemKey)}`);
+      if (eventId === null || isApiError(eventId)) return eventId;
+      const body = await eventBody(input);
+      // A patch keeps fields it does not name, so switching between all-day and timed must clear the other kind.
+      const unset = input.date !== undefined ? { dateTime: null, timeZone: null } : { date: null };
+      const patched = await deps.fetch(`${CALENDAR_URL}/${encodeURIComponent(eventId)}`, {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          colorId: null,
+          ...body,
+          start: { ...unset, ...asRecord(body.start) },
+          end: { ...unset, ...asRecord(body.end) },
+        }),
+      });
+      if (patched.status === 404 || patched.status === 410) return null;
+      if (!patched.ok) return apiError('upstream-unavailable', 'calendar writer is unavailable', true);
+      return { eventId };
+    } catch {
+      return apiError('upstream-unavailable', 'calendar writer is unavailable', true);
+    }
+  };
+
   const insert = async (input: CalendarEventCreateRequest): Promise<CalendarEventWriteResult | ApiError> => {
     const token = await ensureToken();
     if (isApiError(token)) return token;
     try {
-      const listParams = new URLSearchParams({
-        privateExtendedProperty: `vcOperationId=${input.operationId}`,
-        fields: 'items(id)',
-      });
-      const listed = await deps.fetch(`${CALENDAR_URL}?${listParams.toString()}`, {
-        headers: { Authorization: `Bearer ${token}` },
-      });
-      if (!listed.ok) return apiError('upstream-unavailable', 'calendar writer is unavailable', true);
-      const listRoot = asRecord(await listed.json().catch(() => null));
-      const items = listRoot && Array.isArray(listRoot.items) ? listRoot.items : [];
-      for (const item of items) {
-        const id = asRecord(item)?.id;
-        if (typeof id === 'string' && id !== '') return { eventId: id };
-      }
+      const existing = await findEvent(token, `vcOperationId=${input.operationId}`);
+      if (isApiError(existing)) return existing;
+      if (existing !== null) return { eventId: existing };
 
-      const body: Record<string, unknown> = {
-        summary: input.title,
-        description: `From Vault Companion${input.notes === undefined ? '' : `\n${input.notes}`}`,
-        extendedProperties: { private: { vcOperationId: input.operationId } },
-      };
-      const colorId = colorForType(input.type);
-      if (colorId !== null) body.colorId = colorId;
-      if (input.date !== undefined) {
-        body.start = { date: input.date };
-        body.end = { date: nextDate(input.date) };
-      } else {
-        body.start = { dateTime: input.start, timeZone: CALENDAR_TIME_ZONE };
-        body.end = { dateTime: input.end, timeZone: CALENDAR_TIME_ZONE };
-      }
       const created = await deps.fetch(CALENDAR_URL, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify(await eventBody(input)),
       });
       if (!created.ok) return apiError('upstream-unavailable', 'calendar writer is unavailable', true);
       const root = asRecord(await created.json().catch(() => null));
@@ -193,5 +234,5 @@ export function createCalendarWriter(deps: CalendarWriterDeps): CalendarWriter {
     }
   };
 
-  return { insert, remove };
+  return { insert, reuseUnlinked, remove };
 }

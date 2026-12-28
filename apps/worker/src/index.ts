@@ -25,8 +25,9 @@ import { createWeekRunwayService } from './week-runway.ts';
 import { createAccessVerifier, createServiceTokenVerifier } from './auth.ts';
 import { createGeminiExplainer } from './gemini.ts';
 import { createClaudeChat } from './claude-chat.ts';
-import { createJevService } from './jev.ts';
-import { BOOK_FOLLOW_UP_TIMEOUT_MS, createBookFollowUpService } from './book-follow-up.ts';
+import { createJevService, DEFAULT_ASK_JEV_PER_DAY } from './jev.ts';
+import { BOOK_FOLLOW_UP_TIMEOUT_MS, BOOK_FOLLOW_UPS_PER_DAY, createBookFollowUpService } from './book-follow-up.ts';
+import { createDailyCap } from './daily-cap.ts';
 import { gatherCandidates } from './morning-brief-gather.ts';
 import { createMoodReader } from './mood-reader.ts';
 import { cloudflareMailer, type BriefEmailBinding } from './morning-brief-email.ts';
@@ -36,6 +37,8 @@ import { EXPLAINER_ROUTE, runExplainerJob } from './research-explainer.ts';
 
 /** ADR-0046: the Morning Brief is always the owner's Copenhagen calendar, never another configured zone. */
 const MORNING_BRIEF_TIME_ZONE = 'Europe/Copenhagen';
+/** ADR-0073: leaves room in the brief's 45 subrequests for the model call and both commits. */
+const MORNING_BRIEF_MAIL_READS = 10;
 
 export interface Env {
   /** Optional leaderboard data source and durable snapshot binding; never used by Dashboard fetches. */
@@ -146,6 +149,7 @@ export function createProductionApp(env: Env, keys?: JWTVerifyGetKey, fetchImpl:
     readNote: notesService.readNote,
     apiKey: env.TYPESAFE_API_KEY,
     fetch: fetchImpl,
+    rateLimit: createDailyCap({ name: 'jev', limit: DEFAULT_ASK_JEV_PER_DAY, kv: env.LEADERBOARD_KV }),
   });
   // The game projection reuses these same read services; it never adds a write target or a third-party call (GAM1-A2).
   const timeZone = env.USER_TIME_ZONE ?? DEFAULT_USER_TIME_ZONE;
@@ -177,6 +181,7 @@ export function createProductionApp(env: Env, keys?: JWTVerifyGetKey, fetchImpl:
     ...createBookFollowUpService({
       readBooks: books.readBooks,
       ...(env.ANTHROPIC_API_KEY ? { chat: createClaudeChat({ apiKey: env.ANTHROPIC_API_KEY, fetch: fetchImpl, timeoutMs: BOOK_FOLLOW_UP_TIMEOUT_MS }) } : {}),
+      rateLimit: createDailyCap({ name: 'book-follow-up', limit: BOOK_FOLLOW_UPS_PER_DAY, kv: env.LEADERBOARD_KV }),
       now: () => Date.now(),
     }),
     ...triage,
@@ -344,6 +349,7 @@ export async function runScheduled(cron: string, env: Env, fetchImpl: typeof fet
           refreshToken: env.GOOGLE_REFRESH_TOKEN,
           fetch: counted,
           now,
+          maxMessageReads: MORNING_BRIEF_MAIL_READS,
         })
         : {
           readCalendar: () => Promise.resolve(unavailable),

@@ -602,6 +602,8 @@ export const ErrorCode = z.enum([
   'not-found',
   'clock-skew',
   'upstream-unavailable',
+  /** ADR-0073: a command crashed the server unexpectedly. Retryable, but the queue gives up after a few of these. */
+  'internal',
   /** ADR-0044: the OAuth token response granted a scope other than exactly calendar.readonly + gmail.metadata. */
   'google-scope-mismatch',
   /** ADR-0044: the OAuth refresh token was revoked/expired (`invalid_grant`). */

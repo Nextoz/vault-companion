@@ -29,7 +29,7 @@ const sha40 = (value: string): string => {
   return out;
 };
 
-function createFakeFetch(files: Record<string, string>) {
+function createFakeFetch(files: Record<string, string>, mail: 'personal' | 'automated' = 'personal') {
   const calls: { kind: string; method: string; url: string }[] = [];
 
   const directEntries = (dir: string) => {
@@ -147,6 +147,10 @@ function createFakeFetch(files: Record<string, string>) {
       }
       if (url.pathname === '/gmail/v1/users/me/messages') {
         call.kind = 'google-mail-list';
+        if (mail === 'automated') {
+          const label = url.searchParams.getAll('labelIds').find((id) => id !== 'INBOX');
+          return json(200, { messages: Array.from({ length: 30 }, (_, i) => ({ id: `${label}-${i}` })) });
+        }
         return json(200, { messages: Array.from({ length: 10 }, (_, i) => ({ id: `msg-${i}` })) });
       }
       if (/^\/gmail\/v1\/users\/me\/messages\/[^/]+$/.test(url.pathname)) {
@@ -154,7 +158,7 @@ function createFakeFetch(files: Record<string, string>) {
         return json(200, {
           payload: {
             headers: [
-              { name: 'From', value: 'Alice Example <alice@example.com>' },
+              { name: 'From', value: mail === 'automated' ? 'Shop <no-reply@example.com>' : 'Alice Example <alice@example.com>' },
               { name: 'Subject', value: 'Synthetic subject' },
               { name: 'Date', value: '2026-10-04T06:00:00Z' },
               { name: 'List-Unsubscribe', value: '' },
@@ -189,7 +193,7 @@ describe('Morning Brief cron subrequest budget (ADR-0055)', () => {
   });
   afterEach(() => vi.useRealTimers());
 
-  it('finishes the full gather scenario within 45 subrequests', async () => {
+  it.each(['personal', 'automated'] as const)('finishes the full gather scenario within 45 subrequests (%s mail)', async (mail) => {
     const { privateKey } = await generateKeyPair('RS256', { extractable: true });
     const files: Record<string, string> = {
       [TODO]: '## Open\n\n- [ ] Synthetic task one #todo\n\n## Done\n',
@@ -199,7 +203,7 @@ describe('Morning Brief cron subrequest budget (ADR-0055)', () => {
       [DAILY_YESTERDAY]: dailyMood('2026-10-03', '2026-10-03T21:30:00.000Z'),
     };
     for (let i = 0; i < 100; i++) files[`Tasks/Synthetic note ${i}.md`] = '# Synthetic note\n';
-    const fake = createFakeFetch(files);
+    const fake = createFakeFetch(files, mail);
     const env: Env = {
       AUTH_MODE: 'access',
       ACCESS_TEAM_DOMAIN: 'https://example.cloudflareaccess.com',

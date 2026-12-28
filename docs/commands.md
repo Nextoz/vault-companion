@@ -45,7 +45,8 @@ type Receipt = {
 
 Errors: `{ operationId, code, message, retryable }` — codes in `vault-contract.md` §5 plus
 `operation-id-reused` (409), `dedupe-unknown` (409, not retryable: needs attention), `unauthorized` (401),
-`forbidden` (403), `invalid` (400), `clock-skew` (400), `upstream-unavailable` (503, retryable).
+`forbidden` (403), `invalid` (400), `clock-skew` (400), `upstream-unavailable` (503, retryable),
+`internal` (503, retryable: the command crashed the server; ADR-0073).
 
 ## Execution algorithm (server)
 
@@ -176,7 +177,8 @@ offers "Reset saved-actions history on this device": receipts and the watermark 
 - **Receipts (A9, R12):** a receipt is stored in IndexedDB (`receipts`) in the same transaction that removes the
   pending record, and kept until a read reports it `included`; only acknowledged receipts may be evicted. A 200 whose
   `operationId` differs from the sent one is not a receipt (retry).
-- Retries: backoff 1 s → 60 s, on `online`, start and focus; the identical stored envelope. No retry limit.
+- Retries: backoff 1 s → 60 s, on `online`, start and focus; the identical stored envelope. No retry limit
+  for outages; after 10 `internal` answers the item needs attention until the user retries it (ADR-0073).
 - `postCommand` aborts after 30 s; the queue classifies the abort as `timeout` and retries.
 - Session expiry (F11): requests use `redirect: 'manual'`; an opaque redirect, 401, or Access 403 ⇒
   `signed-out` state: queue paused, "Sign in again" performs a top-level navigation, then the queue resumes

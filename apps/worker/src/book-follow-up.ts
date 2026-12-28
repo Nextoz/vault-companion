@@ -1,38 +1,26 @@
 // ADR-0063/0071: one saved reflection leaves to Claude (Anthropic); titles and other entries never enter the prompt.
 import { BookFollowUpResponse, canonicalBookTitle, type ApiError, type BookFollowUpRequest, type BooksResponse } from '@vault-companion/contracts';
 import { CLAUDE_MODEL, type ModelChat } from './claude-chat.ts';
+import { createDailyCap, type DailyCap } from './daily-cap.ts';
 
 export const BOOK_FOLLOW_UP_MODEL = CLAUDE_MODEL;
 export const BOOK_FOLLOW_UP_SYSTEM = 'ask one short follow-up question, one line, in the language of the text';
 export const BOOK_FOLLOW_UP_TIMEOUT_MS = 30_000;
 
-export interface BookFollowUpRateLimit { allow(): boolean }
+export const BOOK_FOLLOW_UPS_PER_DAY = 5;
+
 export interface BookFollowUpDeps {
   readonly readBooks: () => Promise<BooksResponse | ApiError>;
   /** Absent when ANTHROPIC_API_KEY is unset. */
   readonly chat?: ModelChat | undefined;
-  readonly rateLimit?: BookFollowUpRateLimit;
+  readonly rateLimit?: DailyCap;
   readonly now?: () => number;
-}
-
-/** Best-effort per-isolate cap, reset by UTC day and deploy, as in createJevDailyRateLimit. */
-export function createBookFollowUpDailyRateLimit(limit = 5, now: () => number = () => Date.now()): BookFollowUpRateLimit {
-  const dayKey = () => new Date(now()).toISOString().slice(0, 10);
-  let day = dayKey();
-  let used = 0;
-  return { allow() {
-    const current = dayKey();
-    if (current !== day) { day = current; used = 0; }
-    if (used >= limit) return false;
-    used += 1;
-    return true;
-  } };
 }
 
 const error = (code: ApiError['code'], message: string, retryable = false): ApiError => ({ code, message, retryable });
 
 export function createBookFollowUpService(deps: BookFollowUpDeps) {
-  const rateLimit = deps.rateLimit ?? createBookFollowUpDailyRateLimit(5, deps.now);
+  const rateLimit = deps.rateLimit ?? createDailyCap({ name: 'book-follow-up', limit: BOOK_FOLLOW_UPS_PER_DAY, now: deps.now });
   return {
     async followUp(request: BookFollowUpRequest): Promise<BookFollowUpResponse | ApiError> {
       if (!deps.chat) return error('follow-up-unavailable', 'Follow-up questions are not configured for this vault yet.');
@@ -48,7 +36,7 @@ export function createBookFollowUpService(deps: BookFollowUpDeps) {
         .filter((entry) => entry.date === request.date)[request.ordinal - 1];
       if (!reflection) return error('reflection-not-found', 'That saved reflection was not found.');
       // Only a valid, chat-bound request consumes the daily quota.
-      if (!rateLimit.allow()) return error('follow-up-rate-limited', 'You have used today’s five follow-up questions. Try again tomorrow.');
+      if (!(await rateLimit.allow())) return error('follow-up-rate-limited', 'You have used today’s five follow-up questions. Try again tomorrow.');
 
       try {
         const outcome = await deps.chat.chat({ model: BOOK_FOLLOW_UP_MODEL, system: BOOK_FOLLOW_UP_SYSTEM, user: reflection.text, timeoutMs: BOOK_FOLLOW_UP_TIMEOUT_MS });

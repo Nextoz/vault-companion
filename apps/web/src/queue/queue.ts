@@ -115,6 +115,8 @@ const claimLockName = (claimId: string) => `vc-claim:${claimId}`;
 export const LEASE_MS = 60_000;
 /** Acknowledged receipts kept for the "Saved to GitHub" list. Unacknowledged receipts are never evicted. */
 const MAX_ACKNOWLEDGED = 20;
+/** ADR-0073: after this many unexpected server failures a change waits for the user instead of retrying forever. */
+const MAX_SERVER_FAILURES = 10;
 
 /** A draft Undo whose completion this device holds neither as a pending item nor as a receipt (ADR-0013). */
 const UNDO_TARGET_UNKNOWN: PendingError = {
@@ -291,7 +293,7 @@ export class PendingQueue {
     await this.#locked(async () => {
       const record = this.#records.get(operationId);
       if (!record || this.#leased(record)) return;
-      const again = (r: PendingRecord): PendingRecord => ({ ...r, state: 'pending', attempts: 0, nextAttemptAt: 0, lastError: null });
+      const again = (r: PendingRecord): PendingRecord => ({ ...r, state: 'pending', attempts: 0, serverFailures: 0, nextAttemptAt: 0, lastError: null });
       const writes = [again(record)];
       for (const dependent of this.#records.values()) {
         if (dependent.dependsOn !== operationId) continue;
@@ -567,17 +569,25 @@ export class PendingQueue {
       case 'attention':
         if ((current.dependencyGeneration ?? 0) !== (sent.dependencyGeneration ?? 0)) {
           // Its predecessor was retried after this request left (N2): back in line behind it, same bytes.
-          await this.#persist({ ...record, state: 'pending', attempts: 0, nextAttemptAt: 0, lastError: null });
+          await this.#persist({ ...record, state: 'pending', attempts: 0, serverFailures: 0, nextAttemptAt: 0, lastError: null });
           return;
         }
         await this.#persist({ ...record, state: 'attention', lastError: outcome.error });
         return;
       case 'retry': {
         const attempts = record.attempts + 1;
+        const serverFailures = (record.serverFailures ?? 0) + (outcome.error.code === 'internal' ? 1 : 0);
+        if (serverFailures >= MAX_SERVER_FAILURES) {
+          // Its effect is unknown, so same-task successors keep waiting (knownNotApplied).
+          const lastError = { code: 'internal', message: 'The server keeps failing on this change.' };
+          await this.#persist({ ...record, state: 'attention', attempts, serverFailures, lastError });
+          return;
+        }
         await this.#persist({
           ...record,
           state: 'pending',
           attempts,
+          serverFailures,
           nextAttemptAt: this.#now() + backoffMs(attempts),
           lastError: outcome.error,
         });
